@@ -1825,11 +1825,21 @@ class PPOTrainer(ABC):
 
         # 3. calculate actor entroy metrics
         actor_config = self.config.actor_rollout_ref.actor
+        entropy_row_weights = (
+            core_algos.compute_prompt_loss_weights(
+                loss_mask=data.batch["response_mask"],
+                batch_keys=batch.keys,
+                loss_agg_mode=actor_config.loss_agg_mode,
+            )
+            if actor_config.loss_agg_mode in core_algos.PROMPT_LOSS_AGG_MODES
+            else None
+        )
         entropy_agg = agg_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
             loss_scale_factor=actor_config.loss_scale_factor,
+            row_loss_weights=entropy_row_weights,
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),
@@ -1948,6 +1958,26 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+
+        actor_loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+        if actor_loss_agg_mode in core_algos.PROMPT_LOSS_AGG_MODES:
+            output["row_loss_weights"] = core_algos.compute_prompt_loss_weights(
+                loss_mask=data.batch["response_mask"],
+                batch_keys=batch.keys,
+                loss_agg_mode=actor_loss_agg_mode,
+            )
+        if self.use_critic:
+            critic_loss_agg_mode = self.config.critic.loss_agg_mode
+            if critic_loss_agg_mode in core_algos.PROMPT_LOSS_AGG_MODES:
+                if critic_loss_agg_mode == actor_loss_agg_mode:
+                    output["critic_row_loss_weights"] = output["row_loss_weights"]
+                else:
+                    output["critic_row_loss_weights"] = core_algos.compute_prompt_loss_weights(
+                        loss_mask=data.batch["response_mask"],
+                        batch_keys=batch.keys,
+                        loss_agg_mode=critic_loss_agg_mode,
+                    )
+
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)

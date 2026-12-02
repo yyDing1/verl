@@ -1,7 +1,7 @@
 Verl LLM Best Practices (DAPO + Qwen3-235B)
 ===========================================
 
-Last updated: 11/03/2025.
+Last updated: 12/02/2026.
 
 Purpose
 -------
@@ -181,7 +181,7 @@ Parameter Reference
 
 :math:`o_i` / :math:`|o_i|`
   - ``actor_rollout_ref.actor.loss_agg_mode``:
-    Loss aggregation mode. Token-level ``token-mean`` matches the recommendations from Dr.GRPO and DAPO; use ``seq-mean-token-mean`` to reproduce the original GRPO behavior.
+    Loss aggregation mode. Token-level ``token-mean`` matches the batch-level default; use ``seq-mean-token-mean`` to reproduce the original GRPO behavior, ``prompt-mean-token-mean`` to average over valid tokens within each prompt group before averaging across prompts (MiMo-style prompt-level token normalization), or ``prompt-mean-session-mean-token-mean`` in multi-session / multi-trajectory agent training to average tokens within each session, across sessions of each prompt, and then across prompts.
 
 :math:`\pi_\theta(o_{i,t} \mid q_i,o_{i,<t})`
   - ``actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu`` / ``actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu``:

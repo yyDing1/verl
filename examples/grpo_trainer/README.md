@@ -23,7 +23,7 @@ For more details, refer to the original paper [DeepSeekMath: Pushing the Limits 
 - `actor_rollout_ref.actor.ppo_mini_batch_size`: global mini-batch for actor updates (must divide `train_batch_size * n`).
 - `actor_rollout_ref.actor.ppo_epochs`: inner-loop epochs over the sampled trajectories.
 - `actor_rollout_ref.actor.clip_ratio`: PPO clip range, default `0.2`.
-- `actor_rollout_ref.actor.loss_agg_mode`: `token-mean` (default), `seq-mean-token-sum`, or `seq-mean-token-mean`.
+- `actor_rollout_ref.actor.loss_agg_mode`: `token-mean` (default), `token-sum`, `seq-mean-token-sum`, `seq-mean-token-mean`, `seq-mean-token-sum-norm`, `prompt-mean-token-mean`, or `prompt-mean-session-mean-token-mean`.
 - `actor_rollout_ref.actor.use_kl_loss=True` + `actor_rollout_ref.actor.kl_loss_coef` / `kl_loss_type`: regularise toward the reference policy via KL loss on the actor.
 - `algorithm.adv_estimator=grpo`.
 

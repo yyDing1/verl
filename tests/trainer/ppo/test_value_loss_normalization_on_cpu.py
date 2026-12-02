@@ -26,7 +26,7 @@ No GPU/model needed.
 import pytest
 import torch
 
-from verl.trainer.ppo.core_algos import compute_value_loss
+from verl.trainer.ppo.core_algos import PROMPT_LOSS_AGG_MODES, compute_prompt_loss_weights, compute_value_loss
 from verl.utils.device import get_device_name, is_device_available
 from verl.utils.metric import AggregationType, Metric, reduce_metrics
 from verl.utils.py_functional import append_to_dict
@@ -250,3 +250,60 @@ def test_value_loss_gradient_invariant_to_microbatch_split(device):
         loss_mb.backward()  # accumulates into accum_vpreds.grad, like gradient accumulation
 
     torch.testing.assert_close(accum_vpreds.grad, whole_vpreds.grad)
+
+
+@pytest.mark.parametrize("mode", PROMPT_LOSS_AGG_MODES)
+@pytest.mark.parametrize("num_micro_batches", [2, 4])
+def test_value_loss_prompt_modes_microbatch_and_dp_invariant(mode, num_micro_batches):
+    """Prompt-level modes in ``compute_value_loss`` remain invariant across micro-batches and DP shards."""
+    batch_size, resp_len = 8, 12
+    lengths = [12, 7, 3, 11, 5, 9, 2, 6]
+    keys = [
+        "uidA_0_0",
+        "uidA_0_1",
+        "uidA_1_0",
+        "uidA_2_0",
+        "uidB_0_0",
+        "uidB_1_0",
+        "uidB_1_1",
+        "pad0_0_0",
+    ]
+    vpreds, values, returns, mask = _make_value_batch(batch_size, resp_len, lengths=lengths)
+    mask[-1].zero_()  # synthetic padding row
+    weights = compute_prompt_loss_weights(mask, keys, mode)
+
+    whole, _ = compute_value_loss(
+        vpreds, returns, values, mask, cliprange_value=_CLIP, loss_agg_mode=mode, row_loss_weights=weights
+    )
+
+    step = batch_size // num_micro_batches
+    accum = sum(
+        compute_value_loss(
+            vpreds[i : i + step],
+            returns[i : i + step],
+            values[i : i + step],
+            mask[i : i + step],
+            cliprange_value=_CLIP,
+            loss_agg_mode=mode,
+            row_loss_weights=weights[i : i + step],
+        )[0]
+        for i in range(0, batch_size, step)
+    )
+    torch.testing.assert_close(accum, whole)
+
+    dp_size = 2
+    rank_step = batch_size // dp_size
+    rank_losses = [
+        compute_value_loss(
+            vpreds[i : i + rank_step],
+            returns[i : i + rank_step],
+            values[i : i + rank_step],
+            mask[i : i + rank_step],
+            cliprange_value=_CLIP,
+            loss_agg_mode=mode,
+            dp_size=dp_size,
+            row_loss_weights=weights[i : i + rank_step],
+        )[0]
+        for i in range(0, batch_size, rank_step)
+    ]
+    torch.testing.assert_close(torch.stack(rank_losses).mean(), whole)

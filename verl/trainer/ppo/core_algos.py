@@ -21,6 +21,7 @@ implement PPO-like algorithms.
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
 from collections import defaultdict
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -1137,6 +1138,89 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
+PROMPT_LOSS_AGG_MODES: tuple[str, ...] = (
+    "prompt-mean-token-mean",
+    "prompt-mean-session-mean-token-mean",
+)
+
+
+def compute_prompt_loss_weights(
+    loss_mask: torch.Tensor,
+    batch_keys: Sequence[str],
+    loss_agg_mode: str,
+) -> torch.Tensor:
+    """Compute per-row global normalization weights for prompt-level loss aggregation modes.
+
+    Trajectory keys must follow TransferQueue's ``{uid}_{session_id}_{index}`` convention.
+    Zero-token prompts (including synthetic padding groups) are excluded from the active
+    prompt count ``U`` and receive zero weight.
+
+    Modes:
+    - ``"prompt-mean-token-mean"``: averages over all valid tokens within each active prompt
+      ``T_u``, then across active prompts ``U``. Row weight is ``1 / (U * T_u)`` when the row
+      has valid tokens, else ``0``.
+    - ``"prompt-mean-session-mean-token-mean"``: averages over all valid tokens across
+      trajectories within each session ``T_{u,s}``, divides by the total number of sessions
+      ``N_u`` materialized for prompt ``u`` (so masked unfinished sessions do not inflate
+      surviving sibling sessions), then averages across active prompts ``U``. Row weight is
+      ``1 / (U * N_u * T_{u,s})`` when the row has valid tokens, else ``0``.
+
+    Args:
+        loss_mask: Binary/boolean mask of shape ``(bs, response_length)``.
+        batch_keys: Sequence of ``bs`` keys formatted as ``{uid}_{session_id}_{index}``.
+        loss_agg_mode: One of :data:`PROMPT_LOSS_AGG_MODES`.
+
+    Returns:
+        1D ``float64`` tensor of shape ``(bs,)`` on ``loss_mask.device``.
+    """
+    if loss_agg_mode not in PROMPT_LOSS_AGG_MODES:
+        raise ValueError(
+            f"Unsupported prompt loss_agg_mode: {loss_agg_mode!r}. Expected one of {PROMPT_LOSS_AGG_MODES}"
+        )
+    if loss_mask.ndim != 2 or len(batch_keys) != loss_mask.shape[0]:
+        raise ValueError(
+            f"batch_keys length ({len(batch_keys)}) must match rows of 2D loss_mask ({tuple(loss_mask.shape)})"
+        )
+
+    parsed_keys: list[tuple[str, str]] = []
+    for key in batch_keys:
+        fields = key.rsplit("_", 2)
+        if len(fields) != 3:
+            raise ValueError(
+                f"Expected TransferQueue trajectory key format '{{uid}}_{{session_id}}_{{index}}', got {key!r}"
+            )
+        parsed_keys.append((fields[0], fields[1]))
+
+    row_lengths = loss_mask.to(torch.bool).sum(dim=-1).tolist()
+    prompt_tokens: dict[str, int] = defaultdict(int)
+    session_tokens: dict[tuple[str, str], int] = defaultdict(int)
+    prompt_sessions: dict[str, set[str]] = defaultdict(set)
+
+    for (uid, session_id), length in zip(parsed_keys, row_lengths, strict=True):
+        prompt_tokens[uid] += length
+        session_tokens[(uid, session_id)] += length
+        prompt_sessions[uid].add(session_id)
+
+    active_prompt_count = sum(total > 0 for total in prompt_tokens.values())
+    if active_prompt_count == 0:
+        return torch.zeros(loss_mask.shape[0], dtype=torch.float64, device=loss_mask.device)
+
+    if loss_agg_mode == "prompt-mean-token-mean":
+        weights = [
+            1.0 / (active_prompt_count * prompt_tokens[uid]) if length > 0 else 0.0
+            for (uid, _), length in zip(parsed_keys, row_lengths, strict=True)
+        ]
+    else:
+        weights = [
+            1.0 / (active_prompt_count * len(prompt_sessions[uid]) * session_tokens[(uid, session_id)])
+            if length > 0
+            else 0.0
+            for (uid, session_id), length in zip(parsed_keys, row_lengths, strict=True)
+        ]
+
+    return torch.tensor(weights, dtype=torch.float64, device=loss_mask.device)
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1145,7 +1229,8 @@ def agg_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
-):
+    row_loss_weights: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """
     Aggregate the loss across global batch to ensure the loss is invariant to fsdp/megatron parallelism.
 
@@ -1162,12 +1247,22 @@ def agg_loss(
         global_batch_size: global batch size
         loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
             Set this to a constant value to ensure consistent normalization throughout training.
+        row_loss_weights: precomputed global per-row weights of shape ``(bs,)`` for
+            ``"prompt-mean-token-mean"`` and ``"prompt-mean-session-mean-token-mean"`` modes.
 
     Returns:
         loss: `a scalar torch.Tensor`
             aggregated loss
     """
-    if loss_agg_mode == "token-mean":
+    if loss_agg_mode in PROMPT_LOSS_AGG_MODES:
+        if row_loss_weights is None or row_loss_weights.shape != (loss_mat.shape[0],):
+            raise ValueError(
+                f"loss_agg_mode={loss_agg_mode!r} requires row_loss_weights of shape ({loss_mat.shape[0]},), "
+                f"got {None if row_loss_weights is None else tuple(row_loss_weights.shape)}"
+            )
+        weights = row_loss_weights.to(device=loss_mat.device, dtype=loss_mat.dtype)
+        loss = verl_F.masked_sum(loss_mat * weights.unsqueeze(-1), loss_mask) * dp_size
+    elif loss_agg_mode == "token-mean":
         if batch_num_tokens is None:
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
@@ -2139,7 +2234,8 @@ def compute_value_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
-):
+    row_loss_weights: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute the clipped value-function loss for PPO.
 
@@ -2167,6 +2263,8 @@ def compute_value_loss(
             Global batch size, forwarded to `agg_loss` for the seq-mean modes. Defaults to None.
         loss_scale_factor (Optional[int], optional):
             Scale factor for the "seq-mean-token-sum-norm" mode, forwarded to `agg_loss`. Defaults to None.
+        row_loss_weights (Optional[torch.Tensor], optional):
+            Per-row global normalization weights forwarded to `agg_loss` for prompt-level modes.
 
     Returns:
         vf_loss (torch.FloatTensor):
@@ -2186,6 +2284,7 @@ def compute_value_loss(
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=loss_scale_factor,
+        row_loss_weights=row_loss_weights,
     )
     vf_clipfrac = verl_F.masked_mean(torch.gt(vf_losses2, vf_losses1).float(), response_mask)
     return vf_loss, vf_clipfrac

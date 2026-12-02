@@ -21,7 +21,7 @@ from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
-from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import PROMPT_LOSS_AGG_MODES, agg_loss, get_policy_loss_fn, kl_penalty
 from verl.utils.metric import AggregationType, Metric
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.utils.losses import ppo_loss
@@ -325,6 +325,11 @@ def distillation_loss(
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info.pop("row_loss_weights", None)
+    if loss_agg_mode in PROMPT_LOSS_AGG_MODES:
+        if "row_loss_weights" not in data:
+            raise ValueError(f"loss_agg_mode={loss_agg_mode!r} requires 'row_loss_weights' in batch data")
+        config.global_batch_info["row_loss_weights"] = data["row_loss_weights"]
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.

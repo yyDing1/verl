@@ -309,6 +309,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
             )
             mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size()
 
+        num_mini_batches_per_epoch = data.shape[0] // mini_batch_size_per_gpu
+        if num_mini_batches_per_epoch > 1:
+            # Prompt-level row_loss_weights are normalized once across the full sampled batch so
+            # intra-prompt / intra-session relative token weights stay exact across random mini-batch
+            # splits; rescaling by K keeps each mini-batch optimizer step at unit expected weight.
+            for weight_key in ("row_loss_weights", "critic_row_loss_weights"):
+                if weight_key in data.keys():
+                    data[weight_key] = data[weight_key] * num_mini_batches_per_epoch
+
         # make iterator
         dataloader = tu.make_iterator(
             data,

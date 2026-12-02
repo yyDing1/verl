@@ -113,6 +113,18 @@ class CriticConfig(BaseConfig):
                         f"ppo_micro_batch_size ({self.ppo_micro_batch_size})"
                     )
 
+        valid_loss_agg_modes = [
+            "token-mean",
+            "token-sum",
+            "seq-mean-token-sum",
+            "seq-mean-token-mean",
+            "seq-mean-token-sum-norm",
+            "prompt-mean-token-mean",
+            "prompt-mean-session-mean-token-mean",
+        ]
+        if self.loss_agg_mode not in valid_loss_agg_modes:
+            raise ValueError(f"Invalid loss_agg_mode: {self.loss_agg_mode}")
+
     def validate(self, n_gpus: int, train_batch_size: int):
         """Validate critic configuration with runtime parameters.
 

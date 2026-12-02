@@ -16,7 +16,13 @@
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import (
+    PROMPT_LOSS_AGG_MODES,
+    agg_loss,
+    compute_value_loss,
+    get_policy_loss_fn,
+    kl_penalty,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
@@ -78,6 +84,11 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info.pop("row_loss_weights", None)
+    if config.loss_agg_mode in PROMPT_LOSS_AGG_MODES:
+        if "row_loss_weights" not in data:
+            raise ValueError(f"loss_agg_mode={config.loss_agg_mode!r} requires 'row_loss_weights' in batch data")
+        config.global_batch_info["row_loss_weights"] = data["row_loss_weights"]
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -87,6 +98,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         or data["batch_num_tokens"] is not None
         or data["global_batch_size"] is not None
         or config.loss_scale_factor is not None
+        or "row_loss_weights" in config.global_batch_info
     ):
         metric_aggregation = AggregationType.SUM
     else:
@@ -210,6 +222,12 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
     global_batch_size = data["global_batch_size"]
+    row_loss_weights = None
+    if config.loss_agg_mode in PROMPT_LOSS_AGG_MODES:
+        weight_key = "critic_row_loss_weights" if "critic_row_loss_weights" in data else "row_loss_weights"
+        if weight_key not in data:
+            raise ValueError(f"loss_agg_mode={config.loss_agg_mode!r} requires {weight_key!r} in batch data")
+        row_loss_weights = data[weight_key]
 
     # When the loss is normalized over the global batch, each micro-batch contributes a partial sum,
     # so the loss metric must be aggregated with SUM to reflect the global-batch mean.
@@ -218,6 +236,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         or batch_num_tokens is not None
         or global_batch_size is not None
         or config.loss_scale_factor is not None
+        or row_loss_weights is not None
     ):
         metric_aggregation = AggregationType.SUM
     else:
@@ -240,6 +259,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=config.loss_scale_factor,
+        row_loss_weights=row_loss_weights,
     )
 
     metrics = {
