@@ -309,6 +309,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
             )
             mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size()
 
+        num_mini_batches_per_epoch = batch_size_per_dp // mini_batch_size_per_gpu
+        if num_mini_batches_per_epoch > 1:
+            for weight_key in ("row_loss_weights", "critic_row_loss_weights"):
+                if weight_key in data.keys():
+                    data[weight_key] = data[weight_key] * num_mini_batches_per_epoch
+
         # make iterator
         dataloader = tu.make_iterator(
             data,
